@@ -99,3 +99,6 @@ go build -o dst-admin-go cmd/server/main.go
 ![QQ 群](docs/image/饥荒开服面板交流issue群聊二维码.png)
 
 
+## 更新代理
+
+登录后可打开 `/api/settings/update-proxy/page` 设置更新代理。详见[更新代理配置](docs/update-proxy.md)。

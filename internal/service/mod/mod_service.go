@@ -3,12 +3,11 @@ package mod
 import (
 	"archive/zip"
 	"bytes"
-	"crypto/tls"
 	"dst-admin-go/internal/model"
 	"dst-admin-go/internal/pkg/utils/fileUtils"
-	"dst-admin-go/internal/pkg/utils/shellUtils"
 	"dst-admin-go/internal/service/archive"
 	"dst-admin-go/internal/service/dstConfig"
+	"dst-admin-go/internal/service/updateproxy"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,13 +19,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	lua "github.com/yuin/gopher-lua"
@@ -234,7 +230,7 @@ func (s *ModService) SearchModList(text string, page, size int, lang string) (*S
 	}
 
 	// 调用 Steam API 搜索
-	urlStr := "http://api.steampowered.com/IPublishedFileService/QueryFiles/v1/"
+	urlStr := "https://api.steampowered.com/IPublishedFileService/QueryFiles/v1/"
 	data := url.Values{
 		"page":             {fmt.Sprintf("%d", page)},
 		"key":              {steamAPIKey},
@@ -255,7 +251,7 @@ func (s *ModService) SearchModList(text string, page, size int, lang string) (*S
 
 	var modData map[string]interface{}
 	for i := 0; i < 2; i++ {
-		resp, err := http.Get(urlStr)
+		resp, err := updateproxy.WorkshopClient(15 * time.Second).Get(urlStr)
 		if err != nil {
 			return nil, fmt.Errorf("搜索mod失败: %w", err)
 		}
@@ -334,13 +330,22 @@ func (s *ModService) SearchModList(text string, page, size int, lang string) (*S
 
 // SubscribeModByModId 订阅并下载模组
 func (s *ModService) SubscribeModByModId(clusterName, modId, lang string) (*model.ModInfo, error) {
+	return s.subscribeMod(clusterName, modId, lang, false)
+}
+
+// RefreshMod refreshes the panel's Workshop download without deleting its metadata first.
+func (s *ModService) RefreshMod(clusterName, modId, lang string) (*model.ModInfo, error) {
+	return s.subscribeMod(clusterName, modId, lang, true)
+}
+
+func (s *ModService) subscribeMod(clusterName, modId, lang string, force bool) (*model.ModInfo, error) {
 	if !isWorkshopId(modId) {
 		// 非workshop mod，从本地读取
 		return s.getLocalModInfo(clusterName, lang, modId)
 	}
 
 	// 从Steam API获取mod信息
-	urlStr := "http://api.steampowered.com/IPublishedFileService/GetDetails/v1/"
+	urlStr := "https://api.steampowered.com/IPublishedFileService/GetDetails/v1/"
 	data := url.Values{}
 	data.Set("key", steamAPIKey)
 	data.Set("language", "6")
@@ -352,7 +357,7 @@ func (s *ModService) SubscribeModByModId(clusterName, modId, lang string) (*mode
 		return nil, fmt.Errorf("创建请求失败: %w", err)
 	}
 
-	client := &http.Client{}
+	client := updateproxy.WorkshopClient(15 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("请求Steam API失败: %w", err)
@@ -386,7 +391,7 @@ func (s *ModService) SubscribeModByModId(clusterName, modId, lang string) (*mode
 	// 检查数据库中是否已存在
 	existingMod, err := s.GetModByModId(modId)
 	if err == nil && existingMod.Modid != "" {
-		if lastTime == existingMod.LastTime {
+		if !force && lastTime == existingMod.LastTime {
 			return existingMod, nil
 		}
 		// 需要更新
@@ -399,7 +404,11 @@ func (s *ModService) SubscribeModByModId(clusterName, modId, lang string) (*mode
 			modConfigJson, _ := json.Marshal(s.getV1ModInfoConfig(clusterName, lang, modId, fileUrlStr))
 			modConfig = string(modConfigJson)
 		} else {
-			modConfigJson, _ := json.Marshal(s.getModInfoConfig(clusterName, lang, modId))
+			info, err := s.loadWorkshopModInfo(clusterName, lang, modId, true)
+			if err != nil {
+				return nil, err
+			}
+			modConfigJson, _ := json.Marshal(info)
 			modConfig = string(modConfigJson)
 		}
 
@@ -426,7 +435,11 @@ func (s *ModService) SubscribeModByModId(clusterName, modId, lang string) (*mode
 		modConfigJson, _ := json.Marshal(s.getV1ModInfoConfig(clusterName, lang, modId, fileUrlStr))
 		modConfig = string(modConfigJson)
 	} else {
-		modConfigJson, _ := json.Marshal(s.getModInfoConfig(clusterName, lang, modId))
+		info, err := s.loadWorkshopModInfo(clusterName, lang, modId, force)
+		if err != nil {
+			return nil, err
+		}
+		modConfigJson, _ := json.Marshal(info)
 		modConfig = string(modConfigJson)
 	}
 
@@ -513,32 +526,17 @@ func (s *ModService) UpdateAllModInfos(clusterName, lang string) error {
 		publishedfiledetail := publishedFileDetails[i]
 		for j := range modInfos {
 			if modInfos[j].Modid == publishedfiledetail.Publishedfileid && modInfos[j].LastTime < publishedfiledetail.TimeUpdated {
-				needUpdateList = append(needUpdateList, modInfos[i])
+				needUpdateList = append(needUpdateList, modInfos[j])
 			}
 		}
 	}
 
-	var wg sync.WaitGroup
-	wg.Add(len(needUpdateList))
-
-	for i := range needUpdateList {
-		go func(i int) {
-			defer func() {
-				if r := recover(); r != nil {
-					log.Println(r)
-				}
-				wg.Done()
-			}()
-			modId := needUpdateList[i].Modid
-			// 删除之前的数据
-			config, _ := s.dstConfig.GetDstConfig(clusterName)
-			modDownloadPath := config.Mod_download_path
-			modPath := filepath.Join(modDownloadPath, "/steamapps/workshop/content/322330/", modId)
-			_ = fileUtils.DeleteDir(modPath)
-			_, _ = s.SubscribeModByModId(clusterName, modId, lang)
-		}(i)
+	// SteamCMD uses shared client state, so refresh the entries one at a time.
+	for _, item := range needUpdateList {
+		if _, err := s.RefreshMod(clusterName, item.Modid, lang); err != nil {
+			return err
+		}
 	}
-	wg.Wait()
 
 	return nil
 }
@@ -612,7 +610,7 @@ func (s *ModService) GetUgcModInfo(clusterName, levelName string) ([]WorkshopIte
 		modIds = append(modIds, key)
 	}
 
-	urlStr := "http://api.steampowered.com/IPublishedFileService/GetDetails/v1/"
+	urlStr := "https://api.steampowered.com/IPublishedFileService/GetDetails/v1/"
 	data := url.Values{}
 	data.Set("key", steamAPIKey)
 	data.Set("language", "6")
@@ -626,7 +624,7 @@ func (s *ModService) GetUgcModInfo(clusterName, levelName string) ([]WorkshopIte
 		return nil, err
 	}
 
-	client := &http.Client{}
+	client := updateproxy.WorkshopClient(15 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -745,67 +743,68 @@ func (s *ModService) parseACFFile(filePath string) map[string]WorkshopItem {
 
 // getModInfoConfig 获取mod配置信息
 func (s *ModService) getModInfoConfig(clusterName, lang, modId string) map[string]interface{} {
+	info, err := s.loadWorkshopModInfo(clusterName, lang, modId, false)
+	if err != nil {
+		log.Println(err)
+		return make(map[string]interface{})
+	}
+	return info
+}
+
+func (s *ModService) loadWorkshopModInfo(clusterName, lang, modId string, refresh bool) (map[string]interface{}, error) {
+	if !isWorkshopId(modId) {
+		return nil, errors.New("无效的 Workshop 模组 ID")
+	}
 	// 从服务器本地读取mod信息
-	if dstModInstalledPath, ok := s.getDstUcgsModsInstalledPath(clusterName, modId); ok {
-		modinfoPath := filepath.Join(dstModInstalledPath, "modinfo.lua")
-		if _, err := os.Stat(modinfoPath); err == nil {
-			return s.readModInfo(lang, modId, modinfoPath)
+	if !refresh {
+		if dstModInstalledPath, ok := s.getDstUcgsModsInstalledPath(clusterName, modId); ok {
+			modinfoPath := filepath.Join(dstModInstalledPath, "modinfo.lua")
+			if _, err := os.Stat(modinfoPath); err == nil {
+				return s.readModInfo(lang, modId, modinfoPath), nil
+			}
 		}
 	}
 
 	// 检查mod文件是否已经存在
-	config, _ := s.dstConfig.GetDstConfig(clusterName)
+	config, err := s.dstConfig.GetDstConfig(clusterName)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(config.Mod_download_path) == "" {
+		return nil, errors.New("未配置模组下载路径")
+	}
 	modDownloadPath := config.Mod_download_path
 	fileUtils.CreateDirIfNotExists(modDownloadPath)
 
 	// 下载的模组位置
 	modPath := filepath.Join(modDownloadPath, "steamapps", "workshop", "content", "322330", modId)
-	if _, err := os.Stat(modPath); err == nil {
+	if _, err := os.Stat(modPath); err == nil && !refresh {
 		log.Println("Mod already downloaded to:", modPath)
 	} else {
 		// 调用 SteamCMD 命令下载 mod
-		steamcmd := config.Steamcmd
-		if runtime.GOOS == "windows" {
-			cmd := "cd /d " + steamcmd + " && Start steamcmd.exe +login anonymous +force_install_dir " + modDownloadPath + " +workshop_download_item 322330 " + modId + " +quit"
-			log.Println("正在下载模组 command:", cmd)
-			_, err := shellUtils.ExecuteCommandInWin(cmd)
-			if err != nil {
-				log.Println("下载mod失败，请检查steamcmd路径是否配置正确", err)
-				return make(map[string]interface{})
-			}
-		} else {
-			var cmd *exec.Cmd
-			if fileUtils.Exists(filepath.Join(steamcmd, "steamcmd")) {
-				cmd = exec.Command(filepath.Join(steamcmd, "steamcmd"), "+login anonymous", "+force_install_dir", modDownloadPath, "+workshop_download_item 322330 "+modId, "+quit")
-			} else {
-				cmd = exec.Command(filepath.Join(steamcmd, "steamcmd.sh"), "+login anonymous", "+force_install_dir", modDownloadPath, "+workshop_download_item 322330 "+modId, "+quit")
-			}
-
-			log.Println("正在下载模组 command:", cmd)
-			output, err := cmd.CombinedOutput()
-			if err != nil {
-				log.Println("下载mod失败，请检查steamcmd路径是否配置正确", err)
-				return make(map[string]interface{})
-			}
-
-			// 解析 SteamCMD 输出
-			re := regexp.MustCompile(`Downloaded item \d+ to "([^"]+)"`)
-			match := re.FindStringSubmatch(string(output))
-			if len(match) < 2 {
-				log.Println("Error parsing output:", string(output))
-				return make(map[string]interface{})
-			}
-			log.Println("Mod downloaded to:", match[1])
+		dir, err := filepath.Abs(modDownloadPath)
+		if err != nil {
+			return nil, fmt.Errorf("无法解析模组下载路径: %w", err)
+		}
+		log.Println("正在下载模组:", modId)
+		output, err := updateproxy.RunSteamCMD(config.Steamcmd, config.Bin,
+			"+force_install_dir", dir, "+login", "anonymous", "+workshop_download_item", "322330", modId, "+quit")
+		if err != nil {
+			log.Print(string(output))
+			return nil, fmt.Errorf("下载模组失败: %w", err)
+		}
+		if !strings.Contains(string(output), "Downloaded item "+modId+" ") {
+			log.Print(string(output))
+			return nil, errors.New("SteamCMD 未报告模组下载成功，请查看面板日志")
 		}
 	}
 
 	// 查找 modinfo.lua 文件
 	modinfoPath := filepath.Join(modPath, "modinfo.lua")
 	if _, err := os.Stat(modinfoPath); err != nil {
-		log.Println("Error finding modinfo.lua:", err)
-		return make(map[string]interface{})
+		return nil, fmt.Errorf("找不到 modinfo.lua: %w", err)
 	}
-	return s.readModInfo(lang, modId, modinfoPath)
+	return s.readModInfo(lang, modId, modinfoPath), nil
 }
 
 // getV1ModInfoConfig 从v1 mod中获取配置
@@ -820,9 +819,7 @@ func (s *ModService) getV1ModInfoConfig(clusterName, lang, modid, fileUrl string
 			log.Println(fileUrl, "下载失败", err)
 			continue
 		}
-		client := http.Client{
-			Timeout: time.Duration(10 * time.Second),
-		}
+		client := updateproxy.WorkshopClient(10 * time.Second)
 		res, err := client.Do(req)
 		if err != nil {
 			log.Println(fileUrl, "下载失败", err)
@@ -965,7 +962,7 @@ func (s *ModService) getVersion(tags interface{}) string {
 
 // searchModInfoByWorkshopId 通过workshopId搜索mod信息
 func (s *ModService) searchModInfoByWorkshopId(modID int) ModInfo {
-	urlStr := "http://api.steampowered.com/IPublishedFileService/GetDetails/v1/"
+	urlStr := "https://api.steampowered.com/IPublishedFileService/GetDetails/v1/"
 	data := url.Values{}
 	data.Set("key", steamAPIKey)
 	data.Set("language", "6")
@@ -977,7 +974,7 @@ func (s *ModService) searchModInfoByWorkshopId(modID int) ModInfo {
 		return ModInfo{}
 	}
 
-	client := &http.Client{}
+	client := updateproxy.WorkshopClient(15 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return ModInfo{}
@@ -1082,7 +1079,7 @@ func (s *ModService) addModInfoToDb(clusterName, lang, modid string) error {
 
 // getModInfo2 从Steam API获取mod基本信息
 func (s *ModService) getModInfo2(modID string) (*model.ModInfo, error) {
-	urlStr := "http://api.steampowered.com/IPublishedFileService/GetDetails/v1/"
+	urlStr := "https://api.steampowered.com/IPublishedFileService/GetDetails/v1/"
 	data := url.Values{}
 	data.Set("key", steamAPIKey)
 	data.Set("language", "6")
@@ -1094,7 +1091,7 @@ func (s *ModService) getModInfo2(modID string) (*model.ModInfo, error) {
 		return nil, err
 	}
 
-	client := &http.Client{}
+	client := updateproxy.WorkshopClient(15 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -1169,7 +1166,7 @@ func (s *ModService) getPublishedFileDetailsBatched(workshopIds []string, batchS
 
 // getPublishedFileDetailsWithGet 通过GET方式获取mod详情
 func (s *ModService) getPublishedFileDetailsWithGet(workshopIds []string) ([]Publishedfiledetail, error) {
-	urlStr := "http://api.steampowered.com/IPublishedFileService/GetDetails/v1/"
+	urlStr := "https://api.steampowered.com/IPublishedFileService/GetDetails/v1/"
 	data := url.Values{}
 	data.Set("key", steamAPIKey)
 	data.Set("language", "6")
@@ -1183,7 +1180,7 @@ func (s *ModService) getPublishedFileDetailsWithGet(workshopIds []string) ([]Pub
 		return nil, err
 	}
 
-	client := &http.Client{}
+	client := updateproxy.WorkshopClient(15 * time.Second)
 	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -1220,10 +1217,7 @@ func (s *ModService) getPublishedFileDetails(workshopIds []string) ([]Publishedf
 		return nil, err
 	}
 
-	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-	}
-	client := &http.Client{Transport: tr}
+	client := updateproxy.WorkshopClient(15 * time.Second)
 	req, err := http.NewRequest("POST", url, payload)
 	if err != nil {
 		return nil, err

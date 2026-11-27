@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>更新代理 · 饥荒管理面板</title>
+<style>
+  :root {color-scheme: light dark; font: 1rem/1.6 system-ui,sans-serif}
+  body {max-width: 44rem; margin: 3rem auto; padding: 0 1rem}
+  label {display: block; font-weight: 600; margin-top: 1rem}
+  select, input, button {font: inherit; padding: .45rem; margin: .25rem 0}
+  input {box-sizing: border-box; width: 100%}
+  button {padding-inline: 1rem}
+  #current {overflow-wrap: anywhere}
+</style>
+<nav><a href="/">返回面板</a></nav>
+<main>
+  <h1>更新代理</h1>
+  <p>只影响面板发起的 SteamCMD 更新及创意工坊请求，不改变游戏联机、大厅注册或游戏内的模组下载。</p>
+  <p id="current">正在读取设置…</p>
+  <form id="settings">
+    <label for="mode">网络模式</label>
+    <select id="mode">
+      <option value="config">使用 config.yml</option>
+      <option value="direct">直连（不使用更新代理）</option>
+      <option value="socks5">SOCKS5</option>
+    </select>
+    <div id="node" hidden>
+      <label for="socks">代理地址</label>
+      <input id="socks" type="password" autocomplete="new-password" maxlength="2000"
+             placeholder="socks5h://127.0.0.1:1080" aria-describedby="hint">
+      <small id="hint">仅允许 localhost、127.0.0.0/8 或私网 IPv4（10/8、172.16/12、192.168/16）。不接受公网 IP 或域名。ZeroTier / WireGuard 请填私网隧道 IP；海外节点请通过隧道或本机代理客户端接入。Linux 需安装 proxychains4。已保存的凭据不会回显。</small>
+    </div>
+    <p><button id="save" disabled>保存</button></p>
+  </form>
+  <p id="message" role="status" aria-live="polite"></p>
+</main>
+<script>
+  const byId = id => document.getElementById(id);
+  const mode = byId("mode"), socks = byId("socks"), save = byId("save");
+  const messages = {config: "使用 config.yml", direct: "直连", socks5: "SOCKS5"};
+  const endpoint = "/api/settings/update-proxy";
+  function showField() {
+    const enabled = mode.value === "socks5";
+    byId("node").hidden = !enabled;
+    socks.disabled = !enabled;
+    socks.required = enabled;
+  }
+  function showState(state) {
+    if (state.mode === "blocked") {
+      mode.value = "socks5";
+      byId("current").textContent = state.warning;
+      showField();
+      return;
+    }
+    mode.value = state.mode;
+    byId("current").textContent = "当前：" + messages[state.mode] + (state.node ? " · " + state.node : "");
+    showField();
+  }
+  async function request(options) {
+    const response = await fetch(endpoint, {cache: "no-store", credentials: "same-origin", ...options});
+    if (response.status === 401) throw new Error("请先返回面板登录。");
+    if (!response.headers.get("content-type")?.includes("application/json")) throw new Error("面板没有返回有效设置。");
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "请求失败。");
+    return data;
+  }
+  mode.addEventListener("change", showField);
+  byId("settings").addEventListener("submit", async event => {
+    event.preventDefault();
+    save.disabled = true;
+    try {
+      const state = await request({
+        method: "PUT",
+        headers: {"Content-Type": "application/json", "X-DST-Settings": "update-proxy"},
+        body: JSON.stringify({mode: mode.value, socks: mode.value === "socks5" ? socks.value : ""})
+      });
+      socks.value = "";
+      showState(state);
+      byId("message").textContent = "已保存。只对接下来发起的更新生效，正在运行的任务不会被切换。";
+    } catch (error) {
+      byId("message").textContent = error.message;
+    } finally {
+      save.disabled = false;
+    }
+  });
+  request().then(state => {
+    showState(state);
+    save.disabled = false;
+  }).catch(error => { byId("message").textContent = error.message; });
+</script>
+</html>

@@ -1,9 +1,7 @@
 package update
 
 import (
-	"dst-admin-go/internal/pkg/utils/shellUtils"
 	"dst-admin-go/internal/service/dstConfig"
-	"log"
 )
 
 type WindowUpdate struct {
@@ -21,12 +19,5 @@ func (u WindowUpdate) Update(clusterName string) error {
 	if err != nil {
 		return err
 	}
-	updateCommand, err := WindowUpdateCommand(config)
-	if err != nil {
-		return err
-	}
-	log.Println("正在更新游戏", "cluster: ", clusterName, "command: ", updateCommand)
-	result, err := shellUtils.ExecuteCommandInWin(updateCommand)
-	log.Println(result)
-	return err
+	return runGameUpdate(clusterName, config)
 }

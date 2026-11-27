@@ -9,22 +9,30 @@ import (
 )
 
 type Config struct {
-	BindAddress       string `yaml:"bindAddress"`
-	Port              string `yaml:"port"`
-	Path              string `yaml:"path"`
-	Db                string `yaml:"database"`
-	DataDir           string `yaml:"dataDir"`
-	SteamAPIKey       string `yaml:"steamAPIKey"`
-	Flag              string `yaml:"flag"`
-	WanIP             string `yaml:"wanip"`
-	WhiteAdminIP      string `yaml:"whiteadminip"`
-	Token             string `yaml:"token"`
-	DstVersionUrl     string `yaml:"dstVersionUrl"`
+	BindAddress       string      `yaml:"bindAddress"`
+	Port              string      `yaml:"port"`
+	Path              string      `yaml:"path"`
+	Db                string      `yaml:"database"`
+	DataDir           string      `yaml:"dataDir"`
+	SteamAPIKey       string      `yaml:"steamAPIKey"`
+	Flag              string      `yaml:"flag"`
+	WanIP             string      `yaml:"wanip"`
+	WhiteAdminIP      string      `yaml:"whiteadminip"`
+	Token             string      `yaml:"token"`
+	DstVersionUrl     string      `yaml:"dstVersionUrl"`
+	UpdateProxy       UpdateProxy `yaml:"updateProxy"`
 	AutoUpdateModinfo struct {
 		Enable              bool `yaml:"enable"`
 		CheckInterval       int  `yaml:"checkInterval"`
 		UpdateCheckInterval int  `yaml:"updateCheckInterval"`
 	} `yaml:"autoUpdateModinfo"`
+}
+
+// UpdateProxy applies only at explicitly wired download call sites.
+type UpdateProxy struct {
+	SOCKS5           string   `yaml:"socks5"`
+	SteamCMDLauncher []string `yaml:"steamcmdLauncher"`
+	WorkshopHTTP     string   `yaml:"workshopHttp"`
 }
 
 const (
@@ -40,8 +48,8 @@ func Load() *Config {
 	if err != nil {
 		fmt.Println(err.Error())
 	}
-	var c *Config
-	err = yaml.Unmarshal(yamlFile, &c)
+	c := &Config{}
+	err = yaml.Unmarshal(yamlFile, c)
 	if err != nil {
 		fmt.Println(err.Error())
 	}

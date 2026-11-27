@@ -1,11 +1,12 @@
 package update
 
 import (
-	"dst-admin-go/internal/pkg/utils/fileUtils"
 	"dst-admin-go/internal/service/dstConfig"
+	"dst-admin-go/internal/service/updateproxy"
+	"errors"
 	"fmt"
+	"log"
 	"path/filepath"
-	"runtime"
 	"strings"
 )
 
@@ -13,60 +14,40 @@ type Update interface {
 	Update(clusterName string) error
 }
 
-func EscapePath(path string) string {
-	if runtime.GOOS == "windows" {
-		return path
+func runGameUpdate(clusterName string, cfg dstConfig.DstConfig) error {
+	args, err := gameUpdateArgs(cfg)
+	if err != nil {
+		return err
 	}
-	// 在这里添加需要转义的特殊字符
-	escapedChars := []string{" ", "'", "(", ")"}
-	for _, char := range escapedChars {
-		path = strings.ReplaceAll(path, char, "\\"+char)
+	log.Println("正在更新游戏", "cluster:", clusterName)
+	output, err := updateproxy.RunSteamCMD(cfg.Steamcmd, cfg.Bin, args...)
+	if len(output) > 0 {
+		log.Print(string(output))
 	}
-	return path
+	if err != nil {
+		return fmt.Errorf("SteamCMD 游戏更新失败: %w", err)
+	}
+	if !strings.Contains(string(output), "Success! App '343050'") {
+		return errors.New("SteamCMD 未报告游戏更新成功，请查看面板日志")
+	}
+	return nil
 }
 
-func GetBaseUpdateCmd(cluster dstConfig.DstConfig) string {
-	steamCmdPath := cluster.Steamcmd
-	dstInstallDir := cluster.Force_install_dir
-	if cluster.Beta == 1 {
-		dstInstallDir = dstInstallDir + "-beta"
+func gameUpdateArgs(cfg dstConfig.DstConfig) ([]string, error) {
+	dir := cfg.Force_install_dir
+	if strings.TrimSpace(dir) == "" {
+		return nil, errors.New("未配置饥荒服务端安装目录")
 	}
-	// 确保路径是跨平台兼容的
-	dstInstallDir = filepath.Clean(EscapePath(dstInstallDir))
-	steamCmdPath = filepath.Clean(steamCmdPath)
-
-	// 构建基本命令
-	baseCmd := "+login anonymous +force_install_dir %s +app_update 343050"
-	if cluster.Beta == 1 {
-		baseCmd += " -beta updatebeta"
+	if cfg.Beta == 1 {
+		dir += "-beta"
 	}
-	baseCmd += " validate +quit"
-	baseCmd = fmt.Sprintf(baseCmd, dstInstallDir)
-	return baseCmd
-}
-
-func WindowUpdateCommand(cluster dstConfig.DstConfig) (string, error) {
-	steamCmdPath := cluster.Steamcmd
-	baseCmd := GetBaseUpdateCmd(cluster)
-
-	var cmd string
-	cmd = fmt.Sprintf("cd /d %s && Start steamcmd.exe %s", steamCmdPath, baseCmd)
-	return cmd, nil
-}
-
-func LinuxUpdateCommand(cluster dstConfig.DstConfig) (string, error) {
-	steamCmdPath := cluster.Steamcmd
-	baseCmd := GetBaseUpdateCmd(cluster)
-	var cmd string
-	steamCmdScript := filepath.Join(steamCmdPath, "steamcmd.sh")
-	if cluster.Bin == 86 {
-		cmd = fmt.Sprintf("cd %s ; box86 ./linux32/steamcmd %s", steamCmdPath, baseCmd)
-	} else {
-		if fileUtils.Exists(steamCmdScript) {
-			cmd = fmt.Sprintf("cd %s ; ./steamcmd.sh %s", steamCmdPath, baseCmd)
-		} else {
-			cmd = fmt.Sprintf("cd %s ; ./steamcmd %s", steamCmdPath, baseCmd)
-		}
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
 	}
-	return cmd, nil
+	args := []string{"+force_install_dir", dir, "+login", "anonymous", "+app_update", "343050"}
+	if cfg.Beta == 1 {
+		args = append(args, "-beta", "updatebeta")
+	}
+	return append(args, "validate", "+quit"), nil
 }

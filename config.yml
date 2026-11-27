@@ -7,6 +7,11 @@ port: 8082
 dataDir: "./data"
 #数据库
 database: dst-db
+#仅代理面板发起的 SteamCMD 更新/下载和创意工坊 HTTP 请求；留空直连
+updateProxy:
+  socks5: ""
+  steamcmdLauncher: []
+  workshopHttp: ""
 #自动检测 单位都是 分钟
 autoCheck:
   # 森林状态检测间隔时间

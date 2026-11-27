@@ -19,6 +19,7 @@ import (
 	"dst-admin-go/internal/service/player"
 	"dst-admin-go/internal/service/schedule"
 	"dst-admin-go/internal/service/update"
+	"dst-admin-go/internal/service/updateproxy"
 	"time"
 
 	"github.com/gin-contrib/sessions"
@@ -88,6 +89,7 @@ func RegisterStaticFile(app *gin.Engine) {
 func Register(cfg *config.Config, db *gorm.DB, router *gin.RouterGroup) {
 
 	// service
+	updateproxy.InitSettings(cfg)
 	dstConfigService := dstConfig.NewDstConfig(db)
 	updateService := update.NewUpdateService(dstConfigService)
 	resolverService, _ := archive.NewPathResolver(dstConfigService)
@@ -128,6 +130,7 @@ func Register(cfg *config.Config, db *gorm.DB, router *gin.RouterGroup) {
 
 	// 中间件
 	router.Use(middleware.Authentication(loginService))
+	handler.RegisterUpdateProxyRoutes(router)
 	router.Use(middleware.ClusterMiddleware(dstConfigService))
 
 	//  route
